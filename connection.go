@@ -405,6 +405,7 @@ func (c UDPContext) String() string {
 type gettyUDPConn struct {
 	gettyConn
 	compressType CompressType
+	lock         sync.RWMutex
 	conn         *net.UDPConn // for server
 }
 
@@ -440,7 +441,9 @@ func newGettyUDPConn(conn *net.UDPConn) *gettyUDPConn {
 func (u *gettyUDPConn) SetCompressType(c CompressType) {
 	switch c {
 	case CompressNone, CompressZip, CompressBestSpeed, CompressBestCompression, CompressHuffman, CompressSnappy:
+		u.lock.Lock()
 		u.compressType = c
+		u.lock.Unlock()
 
 	default:
 		panic(fmt.Sprintf("illegal comparess type %d", c))
@@ -449,17 +452,24 @@ func (u *gettyUDPConn) SetCompressType(c CompressType) {
 
 // udp connection read
 func (u *gettyUDPConn) recv(p []byte) (int, *net.UDPAddr, error) {
+	u.lock.RLock()
+	conn := u.conn
+	u.lock.RUnlock()
+	if conn == nil {
+		return 0, nil, perrors.WithStack(net.ErrClosed)
+	}
+
 	if u.rTimeout.Load() > 0 {
 		// Set Deadline every time, since golang has fixed the performance issue
 		// See https://github.com/golang/go/issues/15133#issuecomment-271571395 for details
 		currentTime := time.Now()
-		if err := u.conn.SetReadDeadline(currentTime.Add(u.rTimeout.Load())); err != nil {
+		if err := conn.SetReadDeadline(currentTime.Add(u.rTimeout.Load())); err != nil {
 			return 0, nil, perrors.WithStack(err)
 		}
 		u.rLastDeadline.Store(currentTime)
 	}
 
-	length, addr, err := u.conn.ReadFromUDP(p) // connected udp also can get return @addr
+	length, addr, err := conn.ReadFromUDP(p) // connected udp also can get return @addr
 	GetLogger().Debugf("ReadFromUDP(p:%d) = {length:%d, peerAddr:%s, error:%v}", len(p), length, addr, err)
 	if err == nil {
 		u.readBytes.Add(uint32(length))
@@ -493,17 +503,24 @@ func (u *gettyUDPConn) Send(udpCtx any) (int, error) {
 		}
 	}
 
+	u.lock.RLock()
+	conn := u.conn
+	u.lock.RUnlock()
+	if conn == nil {
+		return 0, perrors.WithStack(net.ErrClosed)
+	}
+
 	if u.wTimeout.Load() > 0 {
 		// Set Deadline every time, since golang has fixed the performance issue
 		// See https://github.com/golang/go/issues/15133#issuecomment-271571395 for details
 		currentTime = time.Now()
-		if err = u.conn.SetWriteDeadline(currentTime.Add(u.wTimeout.Load())); err != nil {
+		if err = conn.SetWriteDeadline(currentTime.Add(u.wTimeout.Load())); err != nil {
 			return 0, perrors.WithStack(err)
 		}
 		u.wLastDeadline.Store(currentTime)
 	}
 
-	if length, _, err = u.conn.WriteMsgUDP(buf, nil, peerAddr); err == nil {
+	if length, _, err = conn.WriteMsgUDP(buf, nil, peerAddr); err == nil {
 		u.writeBytes.Add((uint32)(len(buf)))
 		u.writePkgNum.Add(1)
 	}
@@ -514,9 +531,13 @@ func (u *gettyUDPConn) Send(udpCtx any) (int, error) {
 
 // close udp connection
 func (u *gettyUDPConn) CloseConn(_ int) {
-	if u.conn != nil {
-		_ = u.conn.Close()
-		u.conn = nil
+	u.lock.Lock()
+	conn := u.conn
+	u.conn = nil
+	u.lock.Unlock()
+
+	if conn != nil {
+		_ = conn.Close()
 	}
 }
 

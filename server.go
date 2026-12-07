@@ -157,15 +157,17 @@ func (s *server) stop() {
 				cancel()
 			}
 			s.server = nil
+			streamListener := s.streamListener
+			s.streamListener = nil
+			pktListener := s.pktListener
+			s.pktListener = nil
 			s.lock.Unlock()
-			if s.streamListener != nil {
+			if streamListener != nil {
 				// let the server exit asap when got error from RunEventLoop.
-				_ = s.streamListener.Close()
-				s.streamListener = nil
+				_ = streamListener.Close()
 			}
-			if s.pktListener != nil {
-				_ = s.pktListener.Close()
-				s.pktListener = nil
+			if pktListener != nil {
+				_ = pktListener.Close()
 			}
 		})
 	}
@@ -211,8 +213,10 @@ func (s *server) listenTCP() error {
 		}
 	}
 
+	s.lock.Lock()
 	s.streamListener = streamListener
-	s.addr = s.streamListener.Addr().String()
+	s.lock.Unlock()
+	s.addr = streamListener.Addr().String()
 
 	return nil
 }
@@ -240,8 +244,10 @@ func (s *server) listenUDP() error {
 		}
 	}
 
+	s.lock.Lock()
 	s.pktListener = pktListener
-	s.addr = s.pktListener.LocalAddr().String()
+	s.lock.Unlock()
+	s.addr = pktListener.LocalAddr().String()
 
 	return nil
 }
@@ -259,7 +265,11 @@ func (s *server) listen() error {
 }
 
 func (s *server) accept(newSession NewSessionCallback) (Session, error) {
-	conn, err := s.streamListener.Accept()
+	ln := s.Listener()
+	if ln == nil {
+		return nil, perrors.WithStack(net.ErrClosed)
+	}
+	conn, err := ln.Accept()
 	if err != nil {
 		return nil, perrors.WithStack(err)
 	}
@@ -331,7 +341,11 @@ func (s *server) runUDPEventLoop(newSession NewSessionCallback) {
 			ss   Session
 		)
 
-		conn = s.pktListener.(*net.UDPConn)
+		pktLn := s.PacketConn()
+		if pktLn == nil {
+			return
+		}
+		conn = pktLn.(*net.UDPConn)
 		ss = newUDPSession(conn, s)
 		if err = newSession(ss); err != nil {
 			_ = conn.Close()
@@ -419,8 +433,12 @@ func (s *server) runWSEventLoop(newSession NewSessionCallback) {
 		}
 		s.lock.Lock()
 		s.server = server
+		ln := s.streamListener
 		s.lock.Unlock()
-		err = server.Serve(s.streamListener)
+		if ln == nil {
+			return
+		}
+		err = server.Serve(ln)
 		if err != nil {
 			if isHTTPServeCloseError(err) {
 				s.logHTTPServeClose(err)
@@ -496,8 +514,12 @@ func (s *server) runWSSEventLoop(newSession NewSessionCallback) {
 		server.SetKeepAlivesEnabled(true)
 		s.lock.Lock()
 		s.server = server
+		ln := s.streamListener
 		s.lock.Unlock()
-		err = server.Serve(tls.NewListener(s.streamListener, config))
+		if ln == nil {
+			return
+		}
+		err = server.Serve(tls.NewListener(ln, config))
 		if err != nil {
 			if isHTTPServeCloseError(err) {
 				s.logHTTPServeClose(err)
@@ -531,10 +553,14 @@ func (s *server) RunEventLoop(newSession NewSessionCallback) {
 }
 
 func (s *server) Listener() net.Listener {
+	s.lock.Lock()
+	defer s.lock.Unlock()
 	return s.streamListener
 }
 
 func (s *server) PacketConn() net.PacketConn {
+	s.lock.Lock()
+	defer s.lock.Unlock()
 	return s.pktListener
 }
 
