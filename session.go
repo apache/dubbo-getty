@@ -193,16 +193,31 @@ func (s *session) Reset() {
 	}
 }
 
+func (s *session) getConnection() Connection {
+	s.lock.RLock()
+	conn := s.Connection
+	s.lock.RUnlock()
+	return conn
+}
+
 func (s *session) Conn() net.Conn {
-	if tc, ok := s.Connection.(*gettyTCPConn); ok {
-		return tc.conn
+	conn := s.getConnection()
+
+	if tc, ok := conn.(*gettyTCPConn); ok {
+		tc.stream.RLock()
+		c := tc.conn
+		tc.stream.RUnlock()
+		return c
 	}
 
-	if uc, ok := s.Connection.(*gettyUDPConn); ok {
-		return uc.conn
+	if uc, ok := conn.(*gettyUDPConn); ok {
+		uc.lock.RLock()
+		c := uc.conn
+		uc.lock.RUnlock()
+		return c
 	}
 
-	if wc, ok := s.Connection.(*gettyWSConn); ok {
+	if wc, ok := conn.(*gettyWSConn); ok {
 		return wc.conn.UnderlyingConn()
 	}
 
@@ -214,15 +229,17 @@ func (s *session) EndPoint() EndPoint {
 }
 
 func (s *session) gettyConn() *gettyConn {
-	if tc, ok := s.Connection.(*gettyTCPConn); ok {
+	conn := s.getConnection()
+
+	if tc, ok := conn.(*gettyTCPConn); ok {
 		return &(tc.gettyConn)
 	}
 
-	if uc, ok := s.Connection.(*gettyUDPConn); ok {
+	if uc, ok := conn.(*gettyUDPConn); ok {
 		return &(uc.gettyConn)
 	}
 
-	if wc, ok := s.Connection.(*gettyWSConn); ok {
+	if wc, ok := conn.(*gettyWSConn); ok {
 		return &(wc.gettyConn)
 	}
 
@@ -361,12 +378,16 @@ func (s *session) RemoveAttribute(key any) {
 }
 
 func (s *session) sessionToken() string {
-	if s.IsClosed() || s.Connection == nil {
+	s.lock.RLock()
+	conn := s.Connection
+	name := s.name
+	s.lock.RUnlock()
+	if s.IsClosed() || conn == nil {
 		return "session-closed"
 	}
 
 	return fmt.Sprintf("{%s:%s:%d:%s<->%s}",
-		s.name, s.EndPoint().EndPointType(), s.ID(), s.LocalAddr(), s.RemoteAddr())
+		name, s.EndPoint().EndPointType(), conn.ID(), conn.LocalAddr(), conn.RemoteAddr())
 }
 
 func (s *session) WritePkg(pkg any, timeout time.Duration) (pkgBytesLenth int, successCount int, err error) {
@@ -406,10 +427,14 @@ func (s *session) WritePkg(pkg any, timeout time.Duration) (pkgBytesLenth int, s
 	}
 	s.packetLock.RLock()
 	defer s.packetLock.RUnlock()
-	if timeout > 0 {
-		s.SetWriteTimeout(timeout)
+	conn := s.getConnection()
+	if conn == nil {
+		return 0, 0, ErrSessionClosed
 	}
-	successCount, err = s.Connection.Send(pkg)
+	if timeout > 0 {
+		conn.SetWriteTimeout(timeout)
+	}
+	successCount, err = conn.Send(pkg)
 	if err != nil {
 		GetLogger().Warnf("%s, [session.WritePkg] @s.Connection.Write(pkg:%#v) = err:%+v", s.Stat(), pkg, err)
 		return len(pkgBytes), successCount, perrors.WithStack(err)
@@ -432,8 +457,13 @@ func (s *session) WriteBytes(pkg []byte) (int, error) {
 		defer s.packetLock.RUnlock()
 	}
 
+	conn := s.getConnection()
+	if conn == nil {
+		return 0, ErrSessionClosed
+	}
+
 	for leftPackageSize > maxPacketLen {
-		_, err := s.Connection.Send(pkg[writeSize:(writeSize + maxPacketLen)])
+		_, err := conn.Send(pkg[writeSize:(writeSize + maxPacketLen)])
 		if err != nil {
 			return writeSize, perrors.Wrapf(err, "s.Connection.Write(pkg len:%d)", len(pkg))
 		}
@@ -445,7 +475,7 @@ func (s *session) WriteBytes(pkg []byte) (int, error) {
 		return writeSize, nil
 	}
 
-	_, err := s.Connection.Send(pkg[writeSize:])
+	_, err := conn.Send(pkg[writeSize:])
 	if err != nil {
 		return writeSize, perrors.Wrapf(err, "s.Connection.Write(pkg len:%d)", len(pkg))
 	}
@@ -463,10 +493,14 @@ func (s *session) WriteBytesArray(pkgs ...[]byte) (int, error) {
 	}
 
 	// reduce syscall and memcopy for multiple packages
-	if _, ok := s.Connection.(*gettyTCPConn); ok {
+	conn := s.getConnection()
+	if conn == nil {
+		return 0, ErrSessionClosed
+	}
+	if _, ok := conn.(*gettyTCPConn); ok {
 		s.packetLock.RLock()
 		defer s.packetLock.RUnlock()
-		lg, err := s.Connection.Send(pkgs)
+		lg, err := conn.Send(pkgs)
 		if err != nil {
 			return 0, perrors.Wrapf(err, "s.Connection.Write(pkgs num:%d)", len(pkgs))
 		}
@@ -518,7 +552,7 @@ func heartbeat(_ gxtime.TimerID, _ time.Time, arg any) error {
 	}
 
 	f := func() {
-		wsConn, wsFlag := ss.Connection.(*gettyWSConn)
+		wsConn, wsFlag := ss.getConnection().(*gettyWSConn)
 		if wsFlag {
 			err := wsConn.writePing()
 			if err != nil {
@@ -641,7 +675,8 @@ func (s *session) handleTCPPackage() error {
 	pktBuf = gxbytes.NewBuffer(nil)
 
 	conn = s.Connection.(*gettyTCPConn)
-	if tlsConn, ok := conn.conn.(*tls.Conn); ok {
+	rawConn, _, _, _ := conn.snapshotStream()
+	if tlsConn, ok := rawConn.(*tls.Conn); ok {
 		tlsHandshaketime := defaultTLSHandshakeTimeout
 		if s.ReadTimeout() > 0 {
 			tlsHandshaketime = s.ReadTimeout()
@@ -988,24 +1023,66 @@ func (s *session) Send(pkg any) (int, error) {
 	if s == nil {
 		return 0, nil
 	}
-	s.lock.RLock()
-	defer s.lock.RUnlock()
-	if s.Connection != nil {
-		return s.Connection.Send(pkg)
+	if conn := s.getConnection(); conn != nil {
+		return conn.Send(pkg)
 	}
 	return 0, nil
+}
+
+func (s *session) SetCompressType(c CompressType) {
+	if s == nil {
+		return
+	}
+	if conn := s.getConnection(); conn != nil {
+		conn.SetCompressType(c)
+	}
 }
 
 func (s *session) ReadTimeout() time.Duration {
 	if s == nil {
 		return time.Duration(0)
 	}
-	s.lock.RLock()
-	defer s.lock.RUnlock()
-	if s.Connection != nil {
-		return s.Connection.ReadTimeout()
+	if conn := s.getConnection(); conn != nil {
+		return conn.ReadTimeout()
 	}
 	return time.Duration(0)
+}
+
+func (s *session) SetReadTimeout(rTimeout time.Duration) {
+	if s == nil {
+		return
+	}
+	if conn := s.getConnection(); conn != nil {
+		conn.SetReadTimeout(rTimeout)
+	}
+}
+
+func (s *session) WriteTimeout() time.Duration {
+	if s == nil {
+		return time.Duration(0)
+	}
+	if conn := s.getConnection(); conn != nil {
+		return conn.WriteTimeout()
+	}
+	return time.Duration(0)
+}
+
+func (s *session) SetWriteTimeout(wTimeout time.Duration) {
+	if s == nil {
+		return
+	}
+	if conn := s.getConnection(); conn != nil {
+		conn.SetWriteTimeout(wTimeout)
+	}
+}
+
+func (s *session) CloseConn(waitSec int) {
+	if s == nil {
+		return
+	}
+	if conn := s.getConnection(); conn != nil {
+		conn.CloseConn(waitSec)
+	}
 }
 
 func (s *session) SetSession(ss Session) {
